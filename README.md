@@ -21,13 +21,13 @@ Shopify (orders/create webhook)
    -> POST https://<service>.onrender.com/webhooks    (Render web service)
    -> verify HMAC signature   (reject forged requests with 401)
    -> reply 200 immediately
-   -> skip if this order ID is already in Postgres
-   -> send Slack alert
-   -> record the order ID in Postgres (Supabase)
+   -> claim the order ID in Postgres (Supabase); skip if a fresh claim or a sent alert exists
+   -> send Slack alert, then mark the order as sent
+   -> if Slack fails, release the claim so reconciliation can recover it
 
 Reconciliation script (run manually)
    -> fetch recent orders through the Admin GraphQL API (paginated)
-   -> alert any order not yet recorded
+   -> for each order without a sent alert: claim it, alert, confirm
 ```
 
 ## Design decisions
@@ -43,9 +43,13 @@ Reconciliation script (run manually)
 - **Dedupe by order ID, not webhook ID.** The webhook handler and the
   reconciliation script both need to answer "did we alert for this order?",
   and only the order ID is available to both. It is the primary key of the
-  `alerted_orders` table.
-- **Alert first, record afterwards.** A failed Slack call leaves the order
-  unrecorded, so reconciliation can recover it. Recording first would lose it.
+  `alerted_orders` table, which is also what makes the claim atomic.
+- **Claim first, confirm after, expire stale claims.** The handler inserts
+  the order ID with status `claimed` before sending, so the database decides
+  which delivery wins and concurrent deliveries can't both alert. After Slack
+  succeeds, the row becomes `sent`. If Slack fails, the claim is deleted. If
+  the process dies mid-way, the claim stays `claimed`, and after 5 minutes
+  the next delivery or reconciliation run can take it over.
 - **Minimal data in Slack and logs.** Messages contain only the order number,
   total and currency. No customer details.
 - **Slack incoming webhook instead of a bot token.** It needs no scopes or
@@ -70,7 +74,7 @@ src/
   shopify.js   token handling and the GraphQL helper
   slack.js     sendAlert(text)
   db.js        shared Postgres connection pool
-  store.js     hasAlerted / markAlerted (Postgres)
+  store.js     hasAlerted / claimOrder / releaseOrder (Postgres)
   server.js    Express webhook receiver
   index.js     example orders query
 scripts/
@@ -93,8 +97,10 @@ scripts/
 
    ```sql
    create table alerted_orders (
-     order_id text primary key,
-     alerted_at timestamptz not null default now()
+    order_id text primary key,
+    status text not null default 'sent',
+    claimed_at timestamptz not null default now(),
+    alerted_at timestamptz not null default now()
    );
    alter table alerted_orders enable row level security;
    ```
@@ -114,6 +120,7 @@ scripts/
    `SHOPIFY_SHOP` is the subdomain only, without `.myshopify.com`.
    `DATABASE_URL` is Supabase's session pooler connection string, which works
    on networks without IPv6.
+
 5. **Run it locally:** `npm install`, then `npm start`.
 6. **Deploy to Render** as a web service: build command `npm install`, start
    command `npm start`, instance type Free, and the same five environment
@@ -129,11 +136,12 @@ scripts/
 ## Scripts
 
 ```
-node scripts/send-test-webhook.js [orderId]    signed fake order; set WEBHOOK_URL to target a deployed server
-node scripts/reconcile.js 24 [--send]          list (or alert) orders from the last 24 hours with no alert
-node scripts/list-webhooks.js                  list webhook subscriptions
-node scripts/delete-webhook.js <id>            delete a subscription
-node scripts/db-check.js                       check the database connection
+node scripts/send-test-webhook.js [orderId]                   signed fake order; set WEBHOOK_URL to target a deployed server
+node scripts/reconcile.js 24 [--send]                         list (or alert) orders from the last 24 hours with no alert
+node scripts/list-webhooks.js                                 list webhook subscriptions
+node scripts/delete-webhook.js <id>                           delete a subscription
+node scripts/db-check.js                                      check the database connection
+node scripts/send-duplicate-webhooks.js [orderId] [copies]    fire identical signed orders in parallel to test the claim
 ```
 
 `reconcile.js` is a dry run unless `--send` is passed.
@@ -159,9 +167,12 @@ WEBHOOK_URL=https://<your-host>/webhooks node scripts/send-test-webhook.js 888
   Reconciliation recovers it.
 - **Reconciliation is manual.** It is not scheduled. A cron job, or a run on
   server startup, would automate it.
-- **Possible double alert.** Two deliveries for the same order arriving at the
-  same instant could both pass the duplicate check and send two alerts. A
-  database-side claim on the order ID would close this.
+- **Stale-claim window.** A claim is treated as abandoned after 5 minutes.
+  If Slack takes longer than that to respond, a second delivery could alert
+  again. If releasing a claim fails after a Slack error, the order stays
+  claimed until the 5 minutes pass.
+- **Reconciliation prints times in Pacific time.** `formatPT` is hardcoded to
+  `America/Los_Angeles`.
 - **Order search timestamps must be wrapped in single quotes.** In testing,
   an unquoted timestamp silently ignored the time and returned every order
   from that day.
